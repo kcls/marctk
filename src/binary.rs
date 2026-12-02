@@ -118,21 +118,33 @@ impl DirectoryEntry {
     pub fn new(which: usize, data_start_idx: usize, dir_bytes: &[u8]) -> Result<Self, String> {
         let start = which * DIRECTORY_ENTRY_LEN;
         let end = start + DIRECTORY_ENTRY_LEN;
-        let bytes = &dir_bytes[start..end];
+        let bytes = dir_bytes
+            .get(start..end)
+            .ok_or_else(|| format!("No directory entry {which}"))?;
 
         let entry_str = match std::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => return Err(format!("Invalid directory bytes: {:?} {}", bytes, e)),
         };
 
-        let field_tag = &entry_str[0..3];
-        let field_len_str = &entry_str[3..7];
-        let field_pos_str = &entry_str[7..12];
+        // None where a character straddles a boundary.
+        let (Some(field_tag), Some(field_len_str), Some(field_pos_str)) = (
+            entry_str.get(0..3),
+            entry_str.get(3..7),
+            entry_str.get(7..12),
+        ) else {
+            return Err(format!("Invalid directory entry: {entry_str:?}"));
+        };
 
         let field_len = match field_len_str.parse::<usize>() {
             Ok(l) => l,
             Err(e) => return Err(format!("Invalid data length value {} {}", field_len_str, e)),
         };
+
+        // A field's length includes its terminator.
+        if field_len == 0 {
+            return Err(format!("Invalid data length 0 for tag={field_tag}"));
+        }
 
         // Where does this field start in the record as a whole
         let field_start_idx = match field_pos_str.parse::<usize>() {
@@ -199,6 +211,15 @@ impl Record {
             &leader_bytes[DATA_OFFSET_START..(DATA_OFFSET_START + DATA_OFFSET_SIZE)];
 
         let data_start_idx = bytes_to_usize(data_offset_bytes)?;
+
+        // The directory and its terminator lie between the leader and the
+        // data.
+        if data_start_idx <= LEADER_SIZE || data_start_idx > rec_byte_count {
+            return Err(format!(
+                "Invalid data offset {} for a record of {} bytes",
+                data_start_idx, rec_byte_count
+            ));
+        }
 
         // The full directory as bytes.
         // -1 to skip the END_OF_FIELD
@@ -276,8 +297,14 @@ impl Record {
         // 1 byte for indicator 2
         let mut field = Field::new(&dir_entry.tag)?;
 
-        field.set_ind1(&field_str[..1])?;
-        field.set_ind2(&field_str[1..2])?;
+        let (Some(ind1), Some(ind2)) = (field_str.get(..1), field_str.get(1..2)) else {
+            return Err(format!(
+                "Data field has no single-byte indicators: tag={}",
+                dir_entry.tag
+            ));
+        };
+        field.set_ind1(ind1)?;
+        field.set_ind2(ind2)?;
 
         // Split the remainder on the subfield separator and
         // build Field's from them.
@@ -285,7 +312,13 @@ impl Record {
 
         for part in &field_parts[1..] {
             // skip the initial SUBFIELD_SEPARATOR
-            let sf = Subfield::new(&part[..1], if part.len() > 1 { &part[1..] } else { "" })?;
+            let mut chars = part.chars();
+            let Some(code) = chars.next() else {
+                // Separators with nothing between them, or at the end:
+                // no subfield.
+                continue;
+            };
+            let sf = Subfield::new(code, chars.as_str())?;
             field.subfields_mut().push(sf);
         }
 
@@ -437,5 +470,88 @@ impl Record {
         bytes[dstart..dend].copy_from_slice(data_start_str.as_bytes());
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A binary record of `fields`, each a tag and its data without the
+    /// field terminator, with the leader's lengths to match.
+    fn binary(fields: &[(&str, &str)]) -> Vec<u8> {
+        let (mut directory, mut data) = (String::new(), String::new());
+        for (tag, body) in fields {
+            let body = format!("{body}\x1E");
+            directory += &format!("{tag}{:04}{:05}", body.len(), data.len());
+            data += &body;
+        }
+        let base = LEADER_SIZE + directory.len() + 1;
+        let total = base + data.len() + 1;
+        format!("{total:05}nam a22{base:05}   4500{directory}\x1E{data}\x1D").into_bytes()
+    }
+
+    /// `bytes` with `with` in place from byte `at`.
+    fn patched(mut bytes: Vec<u8>, at: usize, with: &str) -> Vec<u8> {
+        bytes[at..at + with.len()].copy_from_slice(with.as_bytes());
+        bytes
+    }
+
+    fn subfields(record: &Record) -> Vec<(&str, &str)> {
+        record.fields()[0]
+            .subfields()
+            .iter()
+            .map(|sf| (sf.code(), sf.content()))
+            .collect()
+    }
+
+    #[test]
+    fn test_reads_fields() {
+        let record =
+            Record::from_binary(&binary(&[("001", "id1"), ("245", "10\x1FaOne\x1Fb")])).unwrap();
+        assert_eq!(record.control_fields()[0].content(), "id1");
+        let field = &record.fields()[0];
+        assert_eq!((field.ind1(), field.ind2()), ("1", "0"));
+        assert_eq!(subfields(&record), [("a", "One"), ("b", "")]);
+    }
+
+    #[test]
+    fn test_reads_a_three_byte_tag_that_is_not_ascii() {
+        let record = Record::from_binary(&binary(&[("2\u{e9}", "10\x1FaOne")])).unwrap();
+        assert_eq!(record.fields()[0].tag(), "2\u{e9}");
+    }
+
+    #[test]
+    fn test_empty_subfields_are_skipped() {
+        let record = Record::from_binary(&binary(&[("245", "10\x1F\x1FaOne\x1F")])).unwrap();
+        assert_eq!(subfields(&record), [("a", "One")]);
+    }
+
+    #[test]
+    fn test_malformed_data_fields_are_errors() {
+        for body in ["", "1", "\u{e9}0\x1Fax", "10\x1F\u{e9}x"] {
+            assert!(
+                Record::from_binary(&binary(&[("245", body)])).is_err(),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_malformed_leaders_and_directories_are_errors() {
+        let record = binary(&[("245", "10\x1FaOne")]);
+        // The data offset: none, inside the leader, past the record.
+        for offset in ["00000", "00024", "99999"] {
+            let bytes = patched(record.clone(), DATA_OFFSET_START, offset);
+            assert!(Record::from_binary(&bytes).is_err(), "{offset}");
+        }
+        // A zero field length.
+        let bytes = patched(record.clone(), LEADER_SIZE + 3, "0000");
+        assert!(Record::from_binary(&bytes).is_err());
+        // A character straddling the end of the tag.
+        let bytes = patched(record.clone(), LEADER_SIZE + 2, "\u{e9}");
+        assert!(Record::from_binary(&bytes).is_err());
+        // An entry past the directory.
+        assert!(DirectoryEntry::new(1, 37, "245001300000".as_bytes()).is_err());
     }
 }
