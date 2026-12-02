@@ -37,10 +37,18 @@ use Rust strings without concern for bytes and UTF-8 conversions.
 ## Requirements
 
 1. Data must be UTF-8 compatible.
-1. Indicators and subfield codes must have a byte length of 1.
-1. Tags must have a byte length of 3.
-1. Leaders must have a byte length of 24.
 1. Binary leader/directory metadata must be sane/usable.
 
 In cases where these conditions are not met, routines exit early with
 explanatory Err()'s.
+
+### Byte counts
+
+MARC21 calls for indicators and subfield codes of 1 byte, tags of 3,
+and a leader of 24.  The constructors and setters (`Subfield::new()`,
+`Field::set_ind1()`, `Record::set_leader()`, and the like) refuse other
+values with an Err().  The parsers keep what they find, though, so a
+record read from XML, binary, or breaker text may hold other values; an
+empty indicator reads as blank.  `to_binary()` returns an Err() for a
+record holding a value the binary format has no room for, and breaker
+text cannot represent such values faithfully either.

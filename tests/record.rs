@@ -170,10 +170,13 @@ fn odd_records() {
         .unwrap();
     assert!(res.is_err());
 
-    let res = Record::from_xml(r#"<record><controlfield tag="1234"></controlfield></record>"#)
+    // Kept as found; only binary output needs a 3-byte tag.
+    let record = Record::from_xml(r#"<record><controlfield tag="1234"></controlfield></record>"#)
         .next()
-        .unwrap();
-    assert!(res.is_err());
+        .unwrap()
+        .expect("Parse Failed");
+    assert_eq!(record.control_fields()[0].tag(), "1234");
+    assert!(record.to_binary().is_err());
 }
 
 #[test]

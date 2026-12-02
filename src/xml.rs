@@ -208,7 +208,7 @@ impl XmlRecordIterator {
                         && name.local_name == "subfield"
                         && let Some(code) = attribute(&attributes, "code")
                     {
-                        Self::start_subfield(context, code)?;
+                        Self::start_subfield(context, code);
                     } else {
                         context.field_depth = Some(depth + 1);
                     }
@@ -228,7 +228,7 @@ impl XmlRecordIterator {
                     if context.capture_depth > 0 {
                         context.capture_depth -= 1;
                     } else {
-                        Self::end_capture(context)?;
+                        Self::end_capture(context);
                     }
                 } else if let Some(depth) = context.field_depth {
                     // At depth 0, the data field itself ends.
@@ -248,17 +248,19 @@ impl XmlRecordIterator {
         Ok(())
     }
 
-    /// Begin a subfield of the data field being read.
-    fn start_subfield(context: &mut XmlParseContext, code: &str) -> Result<(), String> {
+    /// Begin a subfield of the data field being read, with its code as
+    /// found.
+    fn start_subfield(context: &mut XmlParseContext, code: &str) {
         if let Some(field) = context.record.fields_mut().last_mut() {
-            field.subfields_mut().push(Subfield::new(code, "")?);
+            field
+                .subfields_mut()
+                .push(Subfield::new_unchecked(code, ""));
             context.capture = Some(Capture::Subfield);
         }
-        Ok(())
     }
 
     /// Apply the text collected for the element that just ended.
-    fn end_capture(context: &mut XmlParseContext) -> Result<(), String> {
+    fn end_capture(context: &mut XmlParseContext) {
         let text = std::mem::take(&mut context.text);
         let record = &mut context.record;
 
@@ -267,7 +269,7 @@ impl XmlRecordIterator {
                 // No leader text, or only whitespace, leaves the default
                 // leader, which is blank.
                 if !text.chars().all(is_xml_whitespace) {
-                    record.set_leader(text)?;
+                    record.set_leader_unchecked(text);
                 }
             }
             Some(Capture::Controlfield) => {
@@ -284,8 +286,6 @@ impl XmlRecordIterator {
             }
             None => {}
         }
-
-        Ok(())
     }
 
     fn handle_start_element(
@@ -303,7 +303,7 @@ impl XmlRecordIterator {
                 if let Some(tag) = attribute(attributes, "tag") {
                     record
                         .control_fields_mut()
-                        .push(Controlfield::new(tag, "")?);
+                        .push(Controlfield::new_unchecked(tag, ""));
                     context.capture = Some(Capture::Controlfield);
                 } else {
                     return Err("Controlfield has no tag".to_string());
@@ -312,17 +312,17 @@ impl XmlRecordIterator {
 
             "datafield" => {
                 let mut field = match attribute(attributes, "tag") {
-                    Some(tag) => Field::new(tag)?,
+                    Some(tag) => Field::new_unchecked(tag),
                     None => {
                         return Err("Data field has no tag".to_string());
                     }
                 };
 
                 if let Some(ind1) = attribute(attributes, "ind1") {
-                    field.set_ind1(ind1)?;
+                    field.set_ind1_unchecked(ind1);
                 }
                 if let Some(ind2) = attribute(attributes, "ind2") {
-                    field.set_ind2(ind2)?;
+                    field.set_ind2_unchecked(ind2);
                 }
 
                 record.fields_mut().push(field);
@@ -620,6 +620,27 @@ mod tests {
             assert_eq!(record.get_field_values("245", "a"), [title]);
         }
         assert!(records.next().is_none());
+    }
+
+    #[test]
+    fn test_keeps_values_as_found() {
+        let xml = r#"<record><leader>short</leader><controlfield tag="010">c</controlfield><controlfield tag="1">d</controlfield><datafield tag="24" ind1="" ind2="10"><subfield code="">empty</subfield><subfield code="Fiction.">long</subfield><subfield code="&#xA9;">multibyte</subfield></datafield></record>"#;
+        let record = only_record(xml);
+        assert_eq!(record.leader(), "short");
+        let tags: Vec<&str> = record.control_fields().iter().map(|cf| cf.tag()).collect();
+        assert_eq!(tags, ["010", "1"]);
+        let field = &record.fields()[0];
+        // An empty indicator reads as blank, as a missing one does.
+        assert_eq!((field.tag(), field.ind1(), field.ind2()), ("24", " ", "10"));
+        assert_eq!(
+            subfields(&record),
+            [("", "empty"), ("Fiction.", "long"), ("\u{a9}", "multibyte")]
+        );
+
+        // Written back as found (the empty indicator as a blank one).
+        let written = record.to_xml_string();
+        assert_eq!(only_record(&written).to_xml_string(), written);
+        assert!(record.to_binary().is_err());
     }
 
     #[test]

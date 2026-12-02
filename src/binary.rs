@@ -287,7 +287,7 @@ impl Record {
         if dir_entry.tag.as_str() < "010" {
             let content = if !field_str.is_empty() { field_str } else { "" };
 
-            let cf = Controlfield::new(&dir_entry.tag, content)?;
+            let cf = Controlfield::new_unchecked(&dir_entry.tag, content);
             self.control_fields_mut().push(cf);
             return Ok(());
         }
@@ -295,7 +295,7 @@ impl Record {
         // 3-bytes for tag
         // 1 byte for indicator 1
         // 1 byte for indicator 2
-        let mut field = Field::new(&dir_entry.tag)?;
+        let mut field = Field::new_unchecked(&dir_entry.tag);
 
         let (Some(ind1), Some(ind2)) = (field_str.get(..1), field_str.get(1..2)) else {
             return Err(format!(
@@ -318,7 +318,8 @@ impl Record {
                 // no subfield.
                 continue;
             };
-            let sf = Subfield::new(code, chars.as_str())?;
+            // Kept as found, multibyte or not.
+            let sf = Subfield::new_unchecked(code, chars.as_str());
             field.subfields_mut().push(sf);
         }
 
@@ -328,6 +329,11 @@ impl Record {
     }
 
     /// Generates the binary form of a MARC record as a vector of bytes.
+    ///
+    /// Err if the record holds a value the binary format has no room
+    /// for: a leader that is not 24 bytes, a tag that is not 3, or an
+    /// indicator or subfield code that is not 1.  The constructors and
+    /// setters refuse such values, but parsers keep them.
     ///
     /// # Examples
     /// ```
@@ -342,8 +348,15 @@ impl Record {
     ///     my_record.to_binary().unwrap(),
     ///     "00059       00037       245002100000\x1E  \x1FaMy favorite book\x1E\x1D".as_bytes()
     /// );
+    ///
+    /// let parsed = Record::from_xml(
+    ///     r#"<record><datafield tag="245"><subfield code="ab">Two-byte code</subfield></datafield></record>"#
+    /// ).next().unwrap().unwrap();
+    /// assert!(parsed.to_binary().is_err());
     /// ```
     pub fn to_binary(&self) -> Result<Vec<u8>, String> {
+        self.check_byte_counts()?;
+
         let mut bytes: Vec<u8> = Vec::new();
 
         bytes.append(&mut self.leader().as_bytes().to_vec());
@@ -529,12 +542,49 @@ mod tests {
 
     #[test]
     fn test_malformed_data_fields_are_errors() {
-        for body in ["", "1", "\u{e9}0\x1Fax", "10\x1F\u{e9}x"] {
+        // No indicators, one, or a character spanning both.
+        for body in ["", "1", "\u{e9}0\x1Fax"] {
             assert!(
                 Record::from_binary(&binary(&[("245", body)])).is_err(),
                 "{body:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_keeps_values_as_found() {
+        let record =
+            Record::from_binary(&binary(&[(" 01", "id"), ("245", "10\x1F\u{e9}x")])).unwrap();
+        assert_eq!(record.control_fields()[0].tag(), " 01");
+        assert_eq!(subfields(&record), [("\u{e9}", "x")]);
+        // A two-byte code has no room in binary.
+        assert!(record.to_binary().is_err());
+    }
+
+    #[test]
+    fn test_to_binary_needs_binary_byte_counts() {
+        let parse = |xml: &str| Record::from_xml(xml).next().unwrap().unwrap();
+        let cases = [
+            ("<leader>short</leader>", "Leader"),
+            (
+                r#"<controlfield tag="1">x</controlfield>"#,
+                "Control field tag",
+            ),
+            (r#"<datafield tag="24"/>"#, "Field tag"),
+            (r#"<datafield tag="245" ind1="10"/>"#, "Field 245 indicator"),
+            (
+                r#"<datafield tag="245"><subfield code="">x</subfield></datafield>"#,
+                "Field 245 subfield code",
+            ),
+        ];
+        for (xml, problem) in cases {
+            let record = parse(&format!("<record>{xml}</record>"));
+            let err = record.to_binary().unwrap_err();
+            assert!(err.starts_with(problem), "{xml}: {err}");
+        }
+        // An empty indicator reads as blank, which binary holds.
+        let record = parse(r#"<record><datafield tag="245" ind1="" ind2=""/></record>"#);
+        assert!(record.to_binary().is_ok());
     }
 
     #[test]

@@ -17,6 +17,15 @@ where
         .ok_or_else(|| format!("Invalid breaker line: {line}"))
 }
 
+/// An indicator in breaker text, where `\` stands for a blank.
+fn breaker_indicator(ind: char) -> String {
+    if ind == '\\' {
+        " ".to_string()
+    } else {
+        ind.to_string()
+    }
+}
+
 /// Replace bare subfield delimiter values with their escaped version.
 pub fn escape_to_breaker(value: &str) -> String {
     value.replace(MARC_BREAKER_SF_DELIMITER, MARC_BREAKER_SF_DELIMITER_ESCAPE)
@@ -173,7 +182,7 @@ impl Record {
 
         if tag.eq("LDR") {
             if len > 4 {
-                self.set_leader(unescape_from_breaker(part(line, 4..)?))?;
+                self.set_leader_unchecked(unescape_from_breaker(part(line, 4..)?));
             }
             return Ok(());
         }
@@ -184,32 +193,33 @@ impl Record {
             } else {
                 "".to_string()
             };
-            let cf = Controlfield::new(tag, content)?;
+            let cf = Controlfield::new_unchecked(tag, content);
             self.control_fields_mut().push(cf);
             return Ok(());
         }
 
-        let mut field = Field::new(tag)?;
+        let mut field = Field::new_unchecked(tag);
 
-        // There is a space between the tag and the 1st indicator.
-
-        if len > 4 {
-            field.set_ind1(part(line, 4..5)?.replace('\\', " "))?;
+        // A space follows the tag, then come one character for each
+        // indicator, then the subfields.  Values are kept as found.
+        let rest = if len > 4 { part(line, 4..)? } else { "" };
+        let mut chars = rest.chars();
+        if let Some(ind) = chars.next() {
+            field.set_ind1_unchecked(breaker_indicator(ind));
+        }
+        if let Some(ind) = chars.next() {
+            field.set_ind2_unchecked(breaker_indicator(ind));
         }
 
-        if len > 5 {
-            field.set_ind2(part(line, 5..6)?.replace('\\', " "))?;
-        }
-
-        if len > 6 {
-            for sf in part(line, 6..)?.split(MARC_BREAKER_SF_DELIMITER_CHAR) {
-                let mut chars = sf.chars();
-                let Some(code) = chars.next() else {
-                    continue;
-                };
-                let content = unescape_from_breaker(chars.as_str()); // maybe ""
-                field.subfields_mut().push(Subfield::new(code, content)?);
-            }
+        for sf in chars.as_str().split(MARC_BREAKER_SF_DELIMITER_CHAR) {
+            let mut chars = sf.chars();
+            let Some(code) = chars.next() else {
+                continue;
+            };
+            let content = unescape_from_breaker(chars.as_str()); // maybe ""
+            field
+                .subfields_mut()
+                .push(Subfield::new_unchecked(code, content));
         }
 
         self.fields_mut().push(field);
@@ -224,7 +234,10 @@ mod breaker_tests {
     fn test_add_breaker_line() {
         let mut record = crate::Record::default();
 
-        assert!(record.add_breaker_line("LDR too short").is_err());
+        // Kept as found; only binary output needs 24 bytes.
+        record.add_breaker_line("LDR too short").unwrap();
+        assert_eq!(record.leader(), "too short");
+        assert!(record.to_binary().is_err());
 
         record
             .add_breaker_line("100 11$aSunshine$b$csquashes")
@@ -253,19 +266,27 @@ mod breaker_tests {
 
     #[test]
     fn test_split_characters_are_errors() {
-        // Each would slice through a character: the tag, the leader or
-        // control field content, an indicator, or a subfield code.
-        for line in [
-            "22\u{e9} 10$afoo",
-            "LDR\u{e9}",
-            "008\u{e9}",
-            "245 \u{e9}0$afoo",
-            "245 1\u{e9}$afoo",
-            "245 10$\u{e9}foo",
-        ] {
+        // Each would slice through a character: the tag, or where the
+        // leader or control field content begins.
+        for line in ["22\u{e9} 10$afoo", "LDR\u{e9}", "008\u{e9}"] {
             let mut record = crate::Record::default();
             assert!(record.add_breaker_line(line).is_err(), "{line:?}");
         }
+    }
+
+    #[test]
+    fn test_keeps_values_as_found() {
+        let mut record = crate::Record::default();
+        record
+            .add_breaker_line("245 \u{e9}\u{3c3}$\u{e9}foo$Fiction.")
+            .unwrap();
+        record.add_breaker_line(" 01 id").unwrap();
+        let field = &record.fields()[0];
+        assert_eq!((field.ind1(), field.ind2()), ("\u{e9}", "\u{3c3}"));
+        let codes: Vec<&str> = field.subfields().iter().map(|sf| sf.code()).collect();
+        assert_eq!(codes, ["\u{e9}", "F"]);
+        assert_eq!(record.control_fields()[0].tag(), " 01");
+        assert!(record.to_binary().is_err());
     }
 
     #[test]

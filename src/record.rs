@@ -52,10 +52,15 @@ impl Controlfield {
             return Err(format!("Invalid Controlfield tag: {tag}"));
         }
 
-        Ok(Controlfield {
-            tag,
+        Ok(Self::new_unchecked(tag, content))
+    }
+
+    /// A Controlfield with any tag, as a parser found it.
+    pub(crate) fn new_unchecked(tag: impl Into<String>, content: impl Into<String>) -> Self {
+        Controlfield {
+            tag: tag.into(),
             content: content.into(),
-        })
+        }
     }
 
     /// Get the tag
@@ -133,10 +138,15 @@ impl Subfield {
     pub fn new(code: impl Into<String>, content: impl Into<String>) -> Result<Self, String> {
         let code = code.into();
         check_byte_count(&code, CODE_SIZE)?;
-        Ok(Subfield {
-            code,
+        Ok(Self::new_unchecked(code, content))
+    }
+
+    /// A Subfield with any code, as a parser found it.
+    pub(crate) fn new_unchecked(code: impl Into<String>, content: impl Into<String>) -> Self {
+        Subfield {
+            code: code.into(),
             content: content.into(),
-        })
+        }
     }
     /// Get the Subfield content.
     pub fn content(&self) -> &str {
@@ -230,13 +240,17 @@ impl Field {
     pub fn new(tag: impl Into<String>) -> Result<Self, String> {
         let tag = tag.into();
         check_byte_count(&tag, TAG_SIZE)?;
+        Ok(Self::new_unchecked(tag))
+    }
 
-        Ok(Field {
-            tag,
+    /// A Field with any tag, as a parser found it.
+    pub(crate) fn new_unchecked(tag: impl Into<String>) -> Self {
+        Field {
+            tag: tag.into(),
             ind1: None,
             ind2: None,
             subfields: Vec::with_capacity(ESTIMATED_NUMBER_OF_SUBFIELDS),
-        })
+        }
     }
     /// Get the tag
     pub fn tag(&self) -> &str {
@@ -277,6 +291,20 @@ impl Field {
         check_byte_count(&ind, CODE_SIZE)?;
         self.ind2 = Some(ind);
         Ok(())
+    }
+
+    /// Set indicator-1 as a parser found it.  An empty one reads as
+    /// blank, as a missing one does.
+    pub(crate) fn set_ind1_unchecked(&mut self, ind: impl Into<String>) {
+        let ind = ind.into();
+        self.ind1 = (!ind.is_empty()).then_some(ind);
+    }
+
+    /// Set indicator-2 as a parser found it.  An empty one reads as
+    /// blank, as a missing one does.
+    pub(crate) fn set_ind2_unchecked(&mut self, ind: impl Into<String>) {
+        let ind = ind.into();
+        self.ind2 = (!ind.is_empty()).then_some(ind);
     }
 
     /// Get a list of subfields with the provided code.
@@ -503,6 +531,36 @@ impl Record {
         let leader = leader.into();
         check_byte_count(&leader, LEADER_SIZE)?;
         self.leader = leader;
+        Ok(())
+    }
+
+    /// Apply a leader value of any length, as a parser found it.
+    pub(crate) fn set_leader_unchecked(&mut self, leader: impl Into<String>) {
+        self.leader = leader.into();
+    }
+
+    /// Err unless every value has the byte count the binary format
+    /// needs: a 24-byte leader, 3-byte tags, and 1-byte indicators and
+    /// subfield codes.  The constructors and setters ensure these, but
+    /// parsers keep what they find.
+    pub(crate) fn check_byte_counts(&self) -> Result<(), String> {
+        check_byte_count(self.leader(), LEADER_SIZE).map_err(|e| format!("Leader: {e}"))?;
+        for cfield in self.control_fields() {
+            check_byte_count(cfield.tag(), TAG_SIZE)
+                .map_err(|e| format!("Control field tag: {e}"))?;
+        }
+        for field in self.fields() {
+            let tag = field.tag();
+            check_byte_count(tag, TAG_SIZE).map_err(|e| format!("Field tag: {e}"))?;
+            for ind in [field.ind1(), field.ind2()] {
+                check_byte_count(ind, CODE_SIZE)
+                    .map_err(|e| format!("Field {tag} indicator: {e}"))?;
+            }
+            for sf in field.subfields() {
+                check_byte_count(sf.code(), CODE_SIZE)
+                    .map_err(|e| format!("Field {tag} subfield code: {e}"))?;
+            }
+        }
         Ok(())
     }
 
