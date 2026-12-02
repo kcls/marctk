@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::io::Cursor;
 use xml::attribute::OwnedAttribute;
+use xml::name::OwnedName;
 use xml::reader::{EventReader, XmlEvent};
 
 use super::Controlfield;
@@ -56,6 +57,21 @@ pub fn escape_xml(value: &str, is_attr: bool) -> Cow<'_, str> {
     Cow::Owned(buf)
 }
 
+/// Whether `name` is a MARCXML element's: in the MARCXML namespace, or
+/// in none.
+fn is_marc_element(name: &OwnedName) -> bool {
+    matches!(name.namespace.as_deref(), None | Some(MARCXML_NAMESPACE))
+}
+
+/// The value of attribute `name`, unqualified, as MARCXML's attributes
+/// are; one in a namespace is another attribute.
+fn attribute<'a>(attributes: &'a [OwnedAttribute], name: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|a| a.name.namespace.is_none() && a.name.local_name == name)
+        .map(|a| a.value.as_str())
+}
+
 /// XML's whitespace characters.
 fn is_xml_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
@@ -99,6 +115,9 @@ struct XmlParseContext {
     /// How many elements are open within the captured one.
     capture_depth: usize,
     text: String,
+    /// How many elements are open within the data field being read, if
+    /// one is: its subfields are those directly within it.
+    field_depth: Option<usize>,
     record_complete: bool,
     doc_complete: bool,
 }
@@ -117,6 +136,7 @@ impl Iterator for XmlRecordIterator {
             capture: None,
             capture_depth: 0,
             text: String::new(),
+            field_depth: None,
             record_complete: false,
             doc_complete: false,
         };
@@ -181,7 +201,18 @@ impl XmlRecordIterator {
                 if context.capture.is_some() {
                     // Within a captured element only text counts.
                     context.capture_depth += 1;
-                } else {
+                } else if let Some(depth) = context.field_depth {
+                    // Within a data field only its own subfields count.
+                    if depth == 0
+                        && is_marc_element(&name)
+                        && name.local_name == "subfield"
+                        && let Some(code) = attribute(&attributes, "code")
+                    {
+                        Self::start_subfield(context, code)?;
+                    } else {
+                        context.field_depth = Some(depth + 1);
+                    }
+                } else if is_marc_element(&name) {
                     self.handle_start_element(context, name.local_name.as_str(), &attributes)?;
                 }
             }
@@ -199,7 +230,10 @@ impl XmlRecordIterator {
                     } else {
                         Self::end_capture(context)?;
                     }
-                } else if name.local_name.as_str() == "record" {
+                } else if let Some(depth) = context.field_depth {
+                    // At depth 0, the data field itself ends.
+                    context.field_depth = depth.checked_sub(1);
+                } else if is_marc_element(&name) && name.local_name.as_str() == "record" {
                     context.record_complete = true;
                 }
             }
@@ -211,6 +245,15 @@ impl XmlRecordIterator {
             _ => {}
         }
 
+        Ok(())
+    }
+
+    /// Begin a subfield of the data field being read.
+    fn start_subfield(context: &mut XmlParseContext, code: &str) -> Result<(), String> {
+        if let Some(field) = context.record.fields_mut().last_mut() {
+            field.subfields_mut().push(Subfield::new(code, "")?);
+            context.capture = Some(Capture::Subfield);
+        }
         Ok(())
     }
 
@@ -257,10 +300,10 @@ impl XmlRecordIterator {
             "leader" => context.capture = Some(Capture::Leader),
 
             "controlfield" => {
-                if let Some(t) = attributes.iter().find(|a| a.name.local_name.eq("tag")) {
+                if let Some(tag) = attribute(attributes, "tag") {
                     record
                         .control_fields_mut()
-                        .push(Controlfield::new(&t.value, "")?);
+                        .push(Controlfield::new(tag, "")?);
                     context.capture = Some(Capture::Controlfield);
                 } else {
                     return Err("Controlfield has no tag".to_string());
@@ -268,40 +311,25 @@ impl XmlRecordIterator {
             }
 
             "datafield" => {
-                let mut field = match attributes.iter().find(|a| a.name.local_name.eq("tag")) {
-                    Some(attr) => Field::new(&attr.value)?,
+                let mut field = match attribute(attributes, "tag") {
+                    Some(tag) => Field::new(tag)?,
                     None => {
                         return Err("Data field has no tag".to_string());
                     }
                 };
 
-                for attr in attributes {
-                    match attr.name.local_name.as_str() {
-                        "ind1" => field.set_ind1(&attr.value)?,
-                        "ind2" => field.set_ind2(&attr.value)?,
-                        _ => {}
-                    }
+                if let Some(ind1) = attribute(attributes, "ind1") {
+                    field.set_ind1(ind1)?;
+                }
+                if let Some(ind2) = attribute(attributes, "ind2") {
+                    field.set_ind2(ind2)?;
                 }
 
                 record.fields_mut().push(field);
+                context.field_depth = Some(0);
             }
 
-            "subfield" => {
-                let field_op = record.fields_mut().last_mut();
-
-                if field_op.is_none() {
-                    return Err("Encounted <subfield/> without a field".to_string());
-                }
-
-                let field = field_op.unwrap();
-                for attr in attributes {
-                    if attr.name.local_name.eq("code") {
-                        context.capture = Some(Capture::Subfield);
-                        field.subfields_mut().push(Subfield::new(&attr.value, "")?);
-                        break;
-                    }
-                }
-            }
+            // A subfield outside a data field is not one.
             _ => {}
         }
 
@@ -318,7 +346,10 @@ impl Record {
     /// Returns an iterator over the XML string which emits Records.
     ///
     /// It can parse MarcXML strings, whether or not they have the appropriate
-    /// XML namespace (`http://www.loc.gov/MARC21/slim`).
+    /// XML namespace (`http://www.loc.gov/MARC21/slim`).  Elements in any
+    /// other namespace, and attributes in any namespace, are not MARC
+    /// and are ignored, though text within a leader, control field or
+    /// subfield counts whatever element holds it.
     ///
     /// # Examples
     ///
@@ -540,6 +571,55 @@ mod tests {
             r#"<record><datafield tag="092" ind1=" " ind2=" "><subfield code="a">X<subfield code="b">Y</subfield>Z</subfield><subfield code="c">W</subfield></datafield></record>"#,
         );
         assert_eq!(subfields(&record), [("a", "XYZ"), ("c", "W")]);
+    }
+
+    #[test]
+    fn test_ignores_elements_in_other_namespaces() {
+        let record = only_record(
+            r#"<record xmlns="http://www.loc.gov/MARC21/slim" xmlns:o="urn:other"><datafield o:tag="999" tag="092" ind1="1" ind2="2" o:ind1="9"><subfield code="a">A<o:i>B</o:i></subfield><o:subfield code="b">foreign</o:subfield><subfield xmlns="" code="c">none</subfield></datafield><o:datafield tag="093"><subfield code="a">foreign field</subfield></o:datafield><o:record/></record>"#,
+        );
+        assert_eq!(record.fields().len(), 1);
+        let field = &record.fields()[0];
+        assert_eq!((field.tag(), field.ind1(), field.ind2()), ("092", "1", "2"));
+        // A foreign element's text is still text of the subfield, and
+        // the MARC subfield within the foreign data field belongs to no
+        // MARC field.
+        assert_eq!(subfields(&record), [("a", "AB"), ("c", "none")]);
+    }
+
+    #[test]
+    fn test_subfields_are_those_directly_within_a_data_field() {
+        let record = only_record(
+            r#"<record><subfield code="x">before any field</subfield><datafield tag="245" ind1=" " ind2=" "><subfield>no code</subfield><wrap><subfield code="y">wrapped</subfield></wrap><subfield code="a">Title</subfield></datafield><subfield code="z">between fields</subfield><datafield tag="246" ind1=" " ind2=" "/><datafield tag="500" ind1=" " ind2=" "><subfield code="a">Note</subfield></datafield></record>"#,
+        );
+        let fields: Vec<(&str, Vec<(&str, &str)>)> = record
+            .fields()
+            .iter()
+            .map(|f| {
+                let sfs = f.subfields().iter().map(|sf| (sf.code(), sf.content()));
+                (f.tag(), sfs.collect())
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("245", vec![("a", "Title")]),
+                ("246", vec![]),
+                ("500", vec![("a", "Note")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_foreign_record_end_does_not_end_the_record() {
+        let mut records = Record::from_xml(
+            r#"<collection xmlns:o="urn:other"><record><o:record></o:record><datafield tag="245" ind1=" " ind2=" "><subfield code="a">One</subfield></datafield></record><record><datafield tag="245" ind1=" " ind2=" "><subfield code="a">Two</subfield></datafield></record></collection>"#,
+        );
+        for title in ["One", "Two"] {
+            let record = records.next().unwrap().unwrap();
+            assert_eq!(record.get_field_values("245", "a"), [title]);
+        }
+        assert!(records.next().is_none());
     }
 
     #[test]
