@@ -56,6 +56,11 @@ pub fn escape_xml(value: &str, is_attr: bool) -> Cow<'_, str> {
     Cow::Owned(buf)
 }
 
+/// XML's whitespace characters.
+fn is_xml_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
 fn contains_escapable_chars(value: &str) -> bool {
     value.contains(|c: char| ['&', '\\', '"', '>', '<'].contains(&c) || c > '~')
 }
@@ -78,11 +83,22 @@ pub struct XmlOptions {
     pub with_xml_declaration: bool,
 }
 
+/// An element whose text is being collected.
+enum Capture {
+    Leader,
+    Controlfield,
+    Subfield,
+}
+
 struct XmlParseContext {
     record: Record,
-    in_cfield: bool,
-    in_subfield: bool,
-    in_leader: bool,
+    /// The element whose text is being collected, if any: all the text
+    /// within it, whitespace, CDATA, and the text of any elements nested
+    /// within it included.
+    capture: Option<Capture>,
+    /// How many elements are open within the captured one.
+    capture_depth: usize,
+    text: String,
     record_complete: bool,
     doc_complete: bool,
 }
@@ -98,9 +114,9 @@ impl Iterator for XmlRecordIterator {
     fn next(&mut self) -> Option<Self::Item> {
         let mut context = XmlParseContext {
             record: Record::new(),
-            in_cfield: false,
-            in_subfield: false,
-            in_leader: false,
+            capture: None,
+            capture_depth: 0,
+            text: String::new(),
             record_complete: false,
             doc_complete: false,
         };
@@ -158,36 +174,32 @@ impl XmlRecordIterator {
         context: &mut XmlParseContext,
         evt: XmlEvent,
     ) -> Result<(), String> {
-        let record = &mut context.record;
-
         match evt {
             XmlEvent::StartElement {
                 name, attributes, ..
             } => {
-                self.handle_start_element(context, name.local_name.as_str(), &attributes)?;
-            }
-
-            XmlEvent::Characters(ref characters) => {
-                if context.in_leader {
-                    record.set_leader(characters)?;
-                    context.in_leader = false;
-                } else if context.in_cfield {
-                    if let Some(cf) = record.control_fields_mut().last_mut() {
-                        cf.set_content(characters);
-                    }
-                    context.in_cfield = false;
-                } else if context.in_subfield {
-                    if let Some(field) = record.fields_mut().last_mut()
-                        && let Some(subfield) = field.subfields_mut().last_mut()
-                    {
-                        subfield.set_content(characters);
-                    }
-                    context.in_subfield = false;
+                if context.capture.is_some() {
+                    // Within a captured element only text counts.
+                    context.capture_depth += 1;
+                } else {
+                    self.handle_start_element(context, name.local_name.as_str(), &attributes)?;
                 }
             }
 
-            XmlEvent::EndElement { name, .. } => {
-                if name.local_name.as_str() == "record" {
+            XmlEvent::Characters(text) | XmlEvent::Whitespace(text) | XmlEvent::CData(text) => {
+                if context.capture.is_some() {
+                    context.text.push_str(&text);
+                }
+            }
+
+            XmlEvent::EndElement { name } => {
+                if context.capture.is_some() {
+                    if context.capture_depth > 0 {
+                        context.capture_depth -= 1;
+                    } else {
+                        Self::end_capture(context)?;
+                    }
+                } else if name.local_name.as_str() == "record" {
                     context.record_complete = true;
                 }
             }
@@ -202,6 +214,37 @@ impl XmlRecordIterator {
         Ok(())
     }
 
+    /// Apply the text collected for the element that just ended.
+    fn end_capture(context: &mut XmlParseContext) -> Result<(), String> {
+        let text = std::mem::take(&mut context.text);
+        let record = &mut context.record;
+
+        match context.capture.take() {
+            Some(Capture::Leader) => {
+                // No leader text, or only whitespace, leaves the default
+                // leader, which is blank.
+                if !text.chars().all(is_xml_whitespace) {
+                    record.set_leader(text)?;
+                }
+            }
+            Some(Capture::Controlfield) => {
+                if let Some(cf) = record.control_fields_mut().last_mut() {
+                    cf.set_content(text);
+                }
+            }
+            Some(Capture::Subfield) => {
+                if let Some(field) = record.fields_mut().last_mut()
+                    && let Some(subfield) = field.subfields_mut().last_mut()
+                {
+                    subfield.set_content(text);
+                }
+            }
+            None => {}
+        }
+
+        Ok(())
+    }
+
     fn handle_start_element(
         &mut self,
         context: &mut XmlParseContext,
@@ -211,14 +254,14 @@ impl XmlRecordIterator {
         let record = &mut context.record;
 
         match name {
-            "leader" => context.in_leader = true,
+            "leader" => context.capture = Some(Capture::Leader),
 
             "controlfield" => {
                 if let Some(t) = attributes.iter().find(|a| a.name.local_name.eq("tag")) {
                     record
                         .control_fields_mut()
                         .push(Controlfield::new(&t.value, "")?);
-                    context.in_cfield = true;
+                    context.capture = Some(Capture::Controlfield);
                 } else {
                     return Err("Controlfield has no tag".to_string());
                 }
@@ -253,7 +296,7 @@ impl XmlRecordIterator {
                 let field = field_op.unwrap();
                 for attr in attributes {
                     if attr.name.local_name.eq("code") {
-                        context.in_subfield = true;
+                        context.capture = Some(Capture::Subfield);
                         field.subfields_mut().push(Subfield::new(&attr.value, "")?);
                         break;
                     }
@@ -450,6 +493,63 @@ mod tests {
             values,
             ["First title".to_string(), "Second title".to_string()]
         );
+    }
+
+    /// The one record in `xml`.
+    fn only_record(xml: &str) -> Record {
+        let mut records = Record::from_xml(xml);
+        let record = records.next().expect("a record").expect("parses");
+        assert!(records.next().is_none(), "one record");
+        record
+    }
+
+    /// The (code, content) of each subfield of `record`'s first field.
+    fn subfields(record: &Record) -> Vec<(&str, &str)> {
+        record.fields()[0]
+            .subfields()
+            .iter()
+            .map(|sf| (sf.code(), sf.content()))
+            .collect()
+    }
+
+    #[test]
+    fn test_keeps_all_text_within_an_element() {
+        let record = only_record(
+            r#"<record><controlfield tag="006">      </controlfield><datafield tag="092" ind1=" " ind2=" "><subfield code="a">  </subfield><subfield code="b"><![CDATA[A & B]]></subfield><subfield code="c">X<i>Y<b>Z</b></i>W</subfield><subfield code="d">P<!-- note -->Q<?pi x?>R</subfield><subfield code="e"> C &amp; D &#xE9; </subfield><subfield code="f"></subfield><subfield code="g"/></datafield></record>"#,
+        );
+        assert_eq!(record.control_fields()[0].content(), "      ");
+        assert_eq!(
+            subfields(&record),
+            [
+                ("a", "  "),
+                ("b", "A & B"),
+                ("c", "XYZW"),
+                ("d", "PQR"),
+                ("e", " C & D \u{e9} "),
+                ("f", ""),
+                ("g", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nested_marc_elements_add_only_text() {
+        // The inner subfield is not a subfield of the field, but its
+        // text is the outer one's.
+        let record = only_record(
+            r#"<record><datafield tag="092" ind1=" " ind2=" "><subfield code="a">X<subfield code="b">Y</subfield>Z</subfield><subfield code="c">W</subfield></datafield></record>"#,
+        );
+        assert_eq!(subfields(&record), [("a", "XYZ"), ("c", "W")]);
+    }
+
+    #[test]
+    fn test_blank_leader_keeps_the_default() {
+        for leader in ["<leader/>", "<leader></leader>", "<leader>\n  </leader>"] {
+            let record = only_record(&format!("<record>{leader}</record>"));
+            assert_eq!(record.leader(), Record::new().leader(), "{leader:?}");
+        }
+        let record = only_record("<record><leader>00000nam a2200000 a 4500</leader></record>");
+        assert_eq!(record.leader(), "00000nam a2200000 a 4500");
     }
 
     #[test]
