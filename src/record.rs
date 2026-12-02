@@ -206,7 +206,8 @@ pub struct Field {
 impl Field {
     /// Create a Field with the provided tag.
     ///
-    /// * `tag` - Must have the correct byte count.
+    /// * `tag` - Must have the correct byte count.  Any three bytes will
+    ///   do, not only 010 through 999: OCLC, for one, uses "DAT".
     ///
     /// # Examples
     ///
@@ -221,19 +222,14 @@ impl Field {
     /// assert_eq!(field.ind1(), " ");
     /// assert_eq!(field.ind2(), " ");
     /// assert_eq!(field.subfields().len(), 0);
+    ///
+    /// assert_eq!(Field::new("DAT").unwrap().tag(), "DAT");
+    /// assert!(Field::new("24").is_err());
     /// ```
     ///
     pub fn new(tag: impl Into<String>) -> Result<Self, String> {
         let tag = tag.into();
         check_byte_count(&tag, TAG_SIZE)?;
-
-        if tag.as_str() < "010" || tag.as_str() > "999" {
-            // Of note, OCLC sometimes creates MARC records with data
-            // fields using the tag "DAT".  For our purposes, the only
-            // thing that really matters is the byte count (checked
-            // above), so just warn for unexpected tags.
-            eprintln!("Unexpected tag for data field: '{tag}'");
-        }
 
         Ok(Field {
             tag,
