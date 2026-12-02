@@ -173,7 +173,7 @@ impl Record {
 
         if tag.eq("LDR") {
             if len > 4 {
-                self.set_leader(part(line, 4..)?)?;
+                self.set_leader(unescape_from_breaker(part(line, 4..)?))?;
             }
             return Ok(());
         }
@@ -207,7 +207,7 @@ impl Record {
                 let Some(code) = chars.next() else {
                     continue;
                 };
-                let content = chars.as_str(); // maybe ""
+                let content = unescape_from_breaker(chars.as_str()); // maybe ""
                 field.subfields_mut().push(Subfield::new(code, content)?);
             }
         }
@@ -231,6 +231,24 @@ mod breaker_tests {
             .unwrap();
         assert_eq!(record.get_field_values("100", "a")[0], "Sunshine");
         assert_eq!(record.get_field_values("100", "b")[0], "");
+    }
+
+    #[test]
+    fn test_dollar_signs_round_trip() {
+        let mut record = crate::Record::default();
+        record.set_leader("00000nam a2200000 a 45$0").unwrap();
+        record.add_control_field("001", "id$1").unwrap();
+        let field = record.add_data_field("245").unwrap();
+        // Parsed indicators are explicit, never the default.
+        field.set_ind1(" ").unwrap();
+        field.set_ind2(" ").unwrap();
+        field.add_subfield("a", "Price $5").unwrap();
+        field.add_subfield("b", "$").unwrap();
+
+        let breaker = record.to_breaker();
+        assert!(!breaker.contains("Price $"), "{breaker}");
+        let back = crate::Record::from_breaker(&breaker).unwrap();
+        assert_eq!(back, record);
     }
 
     #[test]
