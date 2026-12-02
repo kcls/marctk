@@ -8,6 +8,15 @@ const MARC_BREAKER_SF_DELIMITER: &str = "$";
 const MARC_BREAKER_SF_DELIMITER_CHAR: char = '$';
 const MARC_BREAKER_SF_DELIMITER_ESCAPE: &str = "{dollar}";
 
+/// `line[range]`, or an error where that would split a character.
+fn part<R>(line: &str, range: R) -> Result<&str, String>
+where
+    R: std::slice::SliceIndex<str, Output = str>,
+{
+    line.get(range)
+        .ok_or_else(|| format!("Invalid breaker line: {line}"))
+}
+
 /// Replace bare subfield delimiter values with their escaped version.
 pub fn escape_to_breaker(value: &str) -> String {
     value.replace(MARC_BREAKER_SF_DELIMITER, MARC_BREAKER_SF_DELIMITER_ESCAPE)
@@ -160,18 +169,18 @@ impl Record {
             return Ok(());
         }
 
-        let tag = &line[..3];
+        let tag = part(line, ..3)?;
 
         if tag.eq("LDR") {
             if len > 4 {
-                self.set_leader(&line[4..])?;
+                self.set_leader(part(line, 4..)?)?;
             }
             return Ok(());
         }
 
         if tag < "010" {
             let content = if len > 4 {
-                unescape_from_breaker(&line[4..])
+                unescape_from_breaker(part(line, 4..)?)
             } else {
                 "".to_string()
             };
@@ -185,20 +194,20 @@ impl Record {
         // There is a space between the tag and the 1st indicator.
 
         if len > 4 {
-            field.set_ind1(line[4..5].replace('\\', " "))?;
+            field.set_ind1(part(line, 4..5)?.replace('\\', " "))?;
         }
 
         if len > 5 {
-            field.set_ind2(line[5..6].replace('\\', " "))?;
+            field.set_ind2(part(line, 5..6)?.replace('\\', " "))?;
         }
 
         if len > 6 {
-            for sf in line[6..].split(MARC_BREAKER_SF_DELIMITER_CHAR) {
-                if sf.is_empty() {
+            for sf in part(line, 6..)?.split(MARC_BREAKER_SF_DELIMITER_CHAR) {
+                let mut chars = sf.chars();
+                let Some(code) = chars.next() else {
                     continue;
-                }
-                let code = &sf[..1];
-                let content = &sf[1..]; // maybe ""
+                };
+                let content = chars.as_str(); // maybe ""
                 field.subfields_mut().push(Subfield::new(code, content)?);
             }
         }
@@ -222,5 +231,32 @@ mod breaker_tests {
             .unwrap();
         assert_eq!(record.get_field_values("100", "a")[0], "Sunshine");
         assert_eq!(record.get_field_values("100", "b")[0], "");
+    }
+
+    #[test]
+    fn test_split_characters_are_errors() {
+        // Each would slice through a character: the tag, the leader or
+        // control field content, an indicator, or a subfield code.
+        for line in [
+            "22\u{e9} 10$afoo",
+            "LDR\u{e9}",
+            "008\u{e9}",
+            "245 \u{e9}0$afoo",
+            "245 1\u{e9}$afoo",
+            "245 10$\u{e9}foo",
+        ] {
+            let mut record = crate::Record::default();
+            assert!(record.add_breaker_line(line).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_reads_multibyte_content() {
+        let mut record = crate::Record::default();
+        record
+            .add_breaker_line("245 10$a\u{e9}t\u{e9}$b\u{3c3}")
+            .unwrap();
+        assert_eq!(record.get_field_values("245", "a")[0], "\u{e9}t\u{e9}");
+        assert_eq!(record.get_field_values("245", "b")[0], "\u{3c3}");
     }
 }
