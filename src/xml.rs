@@ -292,7 +292,7 @@ impl XmlRecordIterator {
         &mut self,
         context: &mut XmlParseContext,
         name: &str,
-        attributes: &Vec<OwnedAttribute>,
+        attributes: &[OwnedAttribute],
     ) -> Result<(), String> {
         let record = &mut context.record;
 
